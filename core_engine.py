@@ -267,9 +267,8 @@ class ServerItem:
 
     def build_export_url(self) -> str:
         new_name = self.get_display_name()
-        encoded_name = new_name.replace(" ", "%20").replace("#", "%23")
         base_url = self.raw_url.split("#", 1)[0]
-        return f"{base_url}#{encoded_name}"
+        return f"{base_url}#{new_name}"
 
     def get_category_priority(self) -> int:
         if getattr(self, "is_paid", False):
