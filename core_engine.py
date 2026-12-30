@@ -70,8 +70,8 @@ DUMMY_CATEGORY_BYPASS = "vless://00000000-0000-0000-0000-000000000000@127.0.0.1:
 # Регулярка для извлечения эмодзи-флагов стран
 FLAG_RE = re.compile(r'[\U0001F1E6-\U0001F1FF]{2}')
 
-# Оставляем ТОЛЬКО VLESS протокол
-VPN_SCHEMES = ("vless://",)
+# Поддерживаемые протоколы (VLESS и Hysteria2)
+VPN_SCHEMES = ("vless://", "hysteria2://", "hy2://")
 
 # Список двухбуквенных кодов европейских государств (без России и без условного "EU")
 EUROPEAN_COUNTRIES = {
@@ -169,7 +169,7 @@ def fetch_source_configs(urls: list[str] = None, timeout: int = 30) -> list[str]
                     lines = [line.strip() for line in content.splitlines() if line.strip()]
                     
                     for line in lines:
-                        if line.startswith("vless://"):
+                        if line.lower().startswith(VPN_SCHEMES):
                             base = line.split("#", 1)[0].strip()
                             if base not in seen_bases:
                                 seen_bases.add(base)
@@ -202,7 +202,7 @@ def parse_source_metadata(lines: list[str]) -> dict:
             if m_time:
                 meta["source_update_time"] = m_time.group(1)
 
-    meta["source_count"] = sum(1 for l in lines if l.startswith("vless://"))
+    meta["source_count"] = sum(1 for l in lines if l.lower().startswith(VPN_SCHEMES))
     return meta
 
 
@@ -221,7 +221,8 @@ class ServerItem:
     def __init__(self, raw_url: str, source_id: int, is_paid: bool = False):
         self.raw_url = raw_url
         self.source_id = source_id
-        self.scheme = "vless"
+        scheme_raw = raw_url.split("://", 1)[0].lower() if "://" in raw_url else "vless"
+        self.scheme = "hysteria2" if scheme_raw in ("hy2", "hysteria2") else scheme_raw
         self.is_paid = is_paid
         
         self.old_name = self._extract_old_name()
@@ -283,7 +284,7 @@ class ServerItem:
 
 
 def parse_all_servers(lines: list[str], start_id: int = 1) -> list[ServerItem]:
-    """Парсит строки в список объектов ServerItem (ТОЛЬКО VLESS, с дедупликацией)."""
+    """Парсит строки в список объектов ServerItem (VLESS, Hysteria2/hy2, с дедупликацией)."""
     servers = []
     source_counter = start_id - 1
     eu_counter = 0
@@ -292,7 +293,7 @@ def parse_all_servers(lines: list[str], start_id: int = 1) -> list[ServerItem]:
     for line in lines:
         if line.startswith("#"):
             continue
-        if not line.startswith("vless://"):
+        if not line.lower().startswith(VPN_SCHEMES):
             continue
             
         base = line.split("#", 1)[0].strip()
@@ -349,7 +350,7 @@ def parse_paid_servers(text_or_lines=None, start_id: int = 1) -> list[ServerItem
     seen_bases = set()
 
     for line in lines:
-        if line.startswith("#") or not line.startswith("vless://"):
+        if line.startswith("#") or not line.lower().startswith(VPN_SCHEMES):
             continue
         base = line.split("#", 1)[0].strip()
         if base in seen_bases:
@@ -364,11 +365,56 @@ def parse_paid_servers(text_or_lines=None, start_id: int = 1) -> list[ServerItem
 
 
 def convert_item_to_xray_outbound(item: ServerItem, tag: str) -> dict | None:
-    """Конвертирует VLESS ServerItem в исходящий узел Xray (outbound)."""
+    """Конвертирует VLESS / Hysteria2 ServerItem в исходящий узел Xray (outbound)."""
     link = item.raw_url
     p = urllib.parse.urlparse(link)
 
     try:
+        if item.scheme == "hysteria2":
+            auth = urllib.parse.unquote(p.netloc.rsplit("@", 1)[0]) if "@" in p.netloc else ""
+            hostport = p.netloc.rsplit("@", 1)[-1]
+            if hostport.startswith("[") and "]" in hostport:
+                host = hostport[1:hostport.index("]")]
+                rest = hostport[hostport.index("]") + 1:]
+                port_str = rest[1:] if rest.startswith(":") else "443"
+            elif ":" in hostport:
+                host, port_str = hostport.rsplit(":", 1)
+            else:
+                host, port_str = hostport, "443"
+            port_first = re.split(r"[-,]", port_str)[0].strip() or "443"
+
+            q_raw = urllib.parse.parse_qs(p.query)
+            q = {k.lower(): v for k, v in q_raw.items()}
+            getq = lambda k, d="": q.get(k.lower(), [d])[0]
+
+            sni = getq("sni") or host
+            insecure = getq("insecure", getq("allowinsecure", "0")).lower() in ("1", "true", "yes")
+            alpn_raw = getq("alpn", "h3")
+            alpn_list = [a.strip() for a in alpn_raw.split(",") if a.strip()] or ["h3"]
+
+            return {
+                "tag": tag,
+                "protocol": "hysteria",
+                "settings": {
+                    "version": 2,
+                    "address": host,
+                    "port": int(port_first)
+                },
+                "streamSettings": {
+                    "network": "hysteria",
+                    "security": "tls",
+                    "tlsSettings": {
+                        "serverName": sni,
+                        "alpn": alpn_list,
+                        "allowInsecure": insecure
+                    },
+                    "hysteriaSettings": {
+                        "version": 2,
+                        "auth": auth
+                    }
+                }
+            }
+
         userinfo, hostport = p.netloc.split("@", 1)
         host, port = (hostport.split(":", 1) if ":" in hostport else (hostport, "443"))
         q = urllib.parse.parse_qs(p.query)

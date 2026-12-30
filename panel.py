@@ -1098,9 +1098,11 @@ class OUVPNPanelApp:
             try:
                 content = txt_editor.get("1.0", "end")
                 lines = [l.strip() for l in content.splitlines() if l.strip()]
-                vless_count = sum(1 for l in lines if l.startswith("vless://"))
+                vless_count = sum(1 for l in lines if l.lower().startswith("vless://"))
+                hy2_count = sum(1 for l in lines if l.lower().startswith(("hysteria2://", "hy2://")))
+                total_valid = vless_count + hy2_count
                 lbl_stats.configure(
-                    text=f"📊 Найдено VLESS: {vless_count} шт. | Всего строк: {len(lines)}"
+                    text=f"📊 Конфигов: {total_valid} (VLESS: {vless_count}, HY2: {hy2_count}) | Строк: {len(lines)}"
                 )
             except Exception:
                 pass
