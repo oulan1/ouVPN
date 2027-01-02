@@ -313,26 +313,98 @@ class ServerItem:
         return 2
 
 
-def parse_all_servers(lines: list[str], start_id: int = 1) -> list[ServerItem]:
-    """Парсит строки в список объектов ServerItem (VLESS, Hysteria2/hy2, с дедупликацией)."""
-    servers = []
-    source_counter = start_id - 1
-    eu_counter = 0
+def _endpoint_dedup_keys(raw_url: str) -> tuple[str, str, str, bool] | None:
+    """Возвращает (host:port, host, root_domain, is_ip) для защиты от спам-дублей поддоменов/IP."""
+    try:
+        p = urllib.parse.urlparse(raw_url)
+        if "@" not in p.netloc:
+            return None
+        _, hostport = p.netloc.rsplit("@", 1)
+        hp = _split_host_port(hostport)
+        if not hp:
+            return None
+        host, port = hp[0].lower(), hp[1]
+        is_ip = bool(re.match(r"^\d{1,3}(\.\d{1,3}){3}$", host) or ":" in host)
+        root = host if is_ip else (".".join(host.split(".")[-2:]) if "." in host else host)
+        return f"{host}:{port}", host, root, is_ip
+    except Exception:
+        return None
+
+
+def parse_all_servers(
+    lines: list[str],
+    start_id: int = 1,
+    max_servers: int = 0,
+    dedup_hosts: bool = True,
+    max_per_host: int = 2,
+    max_per_root: int = 5,
+) -> list[ServerItem]:
+    """
+    Парсит строки в список объектов ServerItem (VLESS, Hysteria2/hy2).
+    - Дедуплицирует по URL, а при dedup_hosts=True дополнительно ограничивает
+      дубли по host:port (1), host/IP (max_per_host) и корневому домену (max_per_root),
+      чтобы один спам-провайдер (вроде *.hk3.hyhuawei.com) не забивал всю подписку.
+    - При max_servers > 0 равномерно отбирает до max_servers серверов,
+      сохраняя приоритет за обходами (is_bypass).
+    """
+    raw_items: list[ServerItem] = []
     seen_bases = set()
+    hp_counts: dict[str, int] = {}
+    host_counts: dict[str, int] = {}
+    root_counts: dict[str, int] = {}
 
     for line in lines:
         if line.startswith("#"):
             continue
         if not line.lower().startswith(VPN_SCHEMES):
             continue
-            
+
         base = line.split("#", 1)[0].strip()
         if base in seen_bases:
             continue
-        seen_bases.add(base)
 
+        if dedup_hosts:
+            keys = _endpoint_dedup_keys(line)
+            if keys:
+                hpk, hk, rk, is_ip = keys
+                if hp_counts.get(hpk, 0) >= 1:
+                    continue
+                if host_counts.get(hk, 0) >= max_per_host:
+                    continue
+                if not is_ip and root_counts.get(rk, 0) >= max_per_root:
+                    continue
+                hp_counts[hpk] = hp_counts.get(hpk, 0) + 1
+                host_counts[hk] = host_counts.get(hk, 0) + 1
+                root_counts[rk] = root_counts.get(rk, 0) + 1
+
+        seen_bases.add(base)
+        raw_items.append(ServerItem(line, 0))
+
+    # Равномерное ограничение количества (приоритет: обходы всегда остаются)
+    if max_servers and max_servers > 0 and len(raw_items) > max_servers:
+        bypass_items = [s for s in raw_items if s.is_bypass]
+        other_items = [s for s in raw_items if not s.is_bypass]
+
+        if len(bypass_items) >= max_servers:
+            selected = bypass_items[:max_servers]
+        else:
+            need = max_servers - len(bypass_items)
+            if need >= len(other_items):
+                picked_others = other_items
+            else:
+                # Равномерная выборка по всем источникам (не только первый репозиторий)
+                picked_others = [other_items[int(i * len(other_items) / need)] for i in range(need)]
+            selected = picked_others + bypass_items
+    else:
+        selected = raw_items
+
+    # Нумерация source_id и eu_num
+    servers: list[ServerItem] = []
+    source_counter = start_id - 1
+    eu_counter = 0
+    for item in selected:
         source_counter += 1
-        item = ServerItem(line, source_counter)
+        item.source_id = source_counter
         if item.is_bypass:
             eu_counter += 1
             item.eu_num = eu_counter

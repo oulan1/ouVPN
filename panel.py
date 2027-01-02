@@ -426,6 +426,17 @@ class OUVPNPanelApp:
         self.search_entry.pack(side="left", padx=(0, 6), ipady=3)
         self.search_entry.bind("<KeyRelease>", lambda e: self.action_filter_table())
 
+        # Лимит количества бесплатных серверов (0 = без лимита)
+        self.limit_entry = tk.Entry(
+            select_bar, font=("Segoe UI", 9), bg="#1c1626", fg="#38bdf8",
+            insertbackground="#ffffff", bd=1, relief="solid", highlightthickness=0, width=7, justify="center"
+        )
+        self.limit_entry.insert(0, "5000")
+        self.limit_entry.pack(side="right", ipady=3)
+
+        limit_lbl = tk.Label(select_bar, text="🎯 Лимит (0=все):", font=("Segoe UI", 9, "bold"), bg=self.c_bg, fg="#38bdf8")
+        limit_lbl.pack(side="right", padx=(10, 4))
+
         # 3.5. Панель комментария к описанию подписки
         comment_bar = tk.Frame(self.root, bg=self.c_bg, padx=15, pady=0)
         comment_bar.pack(fill="x", pady=(0, 8))
@@ -858,21 +869,40 @@ class OUVPNPanelApp:
 
     # ----------------- Кнопки и действия -----------------
 
+    def _get_server_limit(self) -> int:
+        """Возвращает лимит бесплатных серверов из поля (0 = без лимита)."""
+        try:
+            raw = self.limit_entry.get().strip()
+            if not raw:
+                return 0
+            val = int(raw)
+            return max(0, val)
+        except Exception:
+            return 0
+
     def action_fetch_servers(self):
-        """Загрузка свежих серверов из источника (ТОЛЬКО VLESS) + платные сервера."""
-        self.set_status("Загрузка VLESS конфигов из источника...")
+        """Загрузка свежих серверов из источников (VLESS + Hysteria2) с учётом лимита и анти-дублей."""
+        limit = self._get_server_limit()
+        limit_note = f" (лимит: {limit})" if limit > 0 else " (без лимита)"
+        self.set_status(f"Загрузка конфигов из {len(core_engine.SOURCE_URLS)} источников{limit_note}...")
         self.btn_fetch.configure(state="disabled")
 
         def worker():
             try:
                 lines = core_engine.fetch_source_configs()
                 meta = core_engine.parse_source_metadata(lines)
-                
-                # Загружаем платные сервера (наверх списка)
+
+                # Загружаем платные сервера (наверх списка, не режутся лимитом и анти-дублями)
                 paid_servers = core_engine.parse_paid_servers(start_id=1)
-                
-                # Парсим публичные сервера
-                public_servers = core_engine.parse_all_servers(lines, start_id=len(paid_servers) + 1)
+
+                # Парсим публичные сервера с защитой от спам-дублей по хосту/домену и лимитом
+                raw_unique = core_engine.parse_all_servers(lines, start_id=1, max_servers=0, dedup_hosts=True)
+                public_servers = core_engine.parse_all_servers(
+                    lines,
+                    start_id=len(paid_servers) + 1,
+                    max_servers=limit,
+                    dedup_hosts=True,
+                )
                 all_servers = paid_servers + public_servers
 
                 def on_done():
@@ -880,8 +910,9 @@ class OUVPNPanelApp:
                     self.card_total.configure(text=str(len(all_servers)))
                     self.card_updated.configure(text=meta.get("source_update_time", "Недавно"))
                     self.populate_table()
-                    paid_note = f" (из них {len(paid_servers)} платных 💎)" if paid_servers else ""
-                    self.set_status(f"Успешно загружено {len(all_servers)} VLESS серверов{paid_note}.")
+                    paid_note = f" | платных: {len(paid_servers)} 💎" if paid_servers else ""
+                    cap_note = f" из {len(raw_unique)} уникальных" if limit > 0 and len(raw_unique) > len(public_servers) else ""
+                    self.set_status(f"Загружено {len(all_servers)} серверов{cap_note} (анти-дубль доменов){paid_note}.")
                     self.btn_fetch.configure(state="normal")
 
                 self.root.after(0, on_done)
@@ -1341,18 +1372,35 @@ class OUVPNPanelApp:
         if self.is_pinging:
             return
 
+        # Если выставлен лимит меньше текущего числа бесплатных серверов — проверяем только выборку + все платные/обходы
+        limit = self._get_server_limit()
+        paid_list = [s for s in self.servers if getattr(s, "is_paid", False)]
+        free_list = [s for s in self.servers if not getattr(s, "is_paid", False)]
+        if limit > 0 and len(free_list) > limit:
+            bypass_free = [s for s in free_list if s.is_bypass]
+            other_free = [s for s in free_list if not s.is_bypass]
+            need = max(0, limit - len(bypass_free))
+            picked_other = (
+                [other_free[int(i * len(other_free) / need)] for i in range(need)]
+                if need > 0 and need < len(other_free)
+                else other_free[:need]
+            )
+            targets = paid_list + picked_other + bypass_free[:limit]
+        else:
+            targets = self.servers
+
         self.is_pinging = True
         self.stop_ping_event.clear()
         self.btn_ping.configure(state="disabled")
         self.btn_stop.configure(state="normal")
-        self.prog_bar["maximum"] = len(self.servers)
+        self.prog_bar["maximum"] = len(targets)
         self.prog_bar["value"] = 0
-        self.set_status("Инициализация проверки пинга через Xray...")
+        self.set_status(f"Инициализация проверки ({len(targets)} серв.)...")
 
         def on_prog(completed, total):
             def ui_update():
                 self.prog_bar["value"] = completed
-                online_now = sum(1 for s in self.servers if s.ping_ms is not None)
+                online_now = sum(1 for s in targets if s.ping_ms is not None)
                 self.set_status(f"Проверка (TCP пре-фильтр → Xray Happ): {completed} из {total} | Онлайн: {online_now}")
             self.root.after(0, ui_update)
 
@@ -1360,7 +1408,7 @@ class OUVPNPanelApp:
             try:
                 core_engine.ensure_xray_binary(on_status=self.set_status)
                 core_engine.test_servers_ping_xray(
-                    self.servers,
+                    targets,
                     on_progress=on_prog,
                     on_status=self.set_status,
                     timeout=5,
