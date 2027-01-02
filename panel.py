@@ -1352,11 +1352,8 @@ class OUVPNPanelApp:
         def on_prog(completed, total):
             def ui_update():
                 self.prog_bar["value"] = completed
-                self.set_status(f"Проверка пинга (Happ + доступ): {completed} из {total}...")
-                for srv in self.servers:
-                    iid = str(srv.source_id)
-                    if self.tree.exists(iid):
-                        self._refresh_tree_row(iid, srv)
+                online_now = sum(1 for s in self.servers if s.ping_ms is not None)
+                self.set_status(f"Проверка (TCP пре-фильтр → Xray Happ): {completed} из {total} | Онлайн: {online_now}")
             self.root.after(0, ui_update)
 
         def worker():
@@ -1367,7 +1364,7 @@ class OUVPNPanelApp:
                     on_progress=on_prog,
                     on_status=self.set_status,
                     timeout=5,
-                    batch_size=80,
+                    batch_size=100,
                     stop_event=self.stop_ping_event
                 )
 

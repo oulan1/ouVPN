@@ -26,6 +26,7 @@ import sys
 import re
 import ssl
 import json
+import socket
 import base64
 import time
 import http.client
@@ -64,10 +65,17 @@ SOURCE_URLS = [
     "https://raw.githubusercontent.com/ShatakVPN/ConfigForge-V2Ray/main/configs/ru/vless.txt",
     "https://raw.githubusercontent.com/ShatakVPN/ConfigForge-V2Ray/main/configs/ru/hysteria2.txt",
     "https://raw.githubusercontent.com/svinakraft-maker/FlareFeed/main/public/hysteria2.txt",
+    # Крупные проверенные пулы (до 10–15к уникальных серверов, фокус РФ / обходы / Hysteria2)
+    "https://raw.githubusercontent.com/nikita29a/FreeProxyList/refs/heads/main/mirror/1.txt",
+    "https://raw.githubusercontent.com/aneek0/goida-vpn-configs/main/githubmirror/26.txt",
+    "https://raw.githubusercontent.com/ShatakVPN/ConfigForge-V2Ray/main/configs/hysteria2.txt",
+    "https://raw.githubusercontent.com/ShatakVPN/ConfigForge-V2Ray/main/configs/vless.txt",
+    "https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Countries/Russia.txt",
 ]
 
-# Адреса для комплексной проверки доступности (Google, Telegram, Discord, Instagram, YouTube)
+# Адреса для комплексной проверки доступности (Google, Cloudflare fallback, Telegram, Discord, Instagram, YouTube)
 PING_TEST_URL_GOOGLE = "http://www.gstatic.com/generate_204"
+PING_TEST_URL_FALLBACK = "http://cp.cloudflare.com/generate_204"
 PING_TEST_URL_TELEGRAM = "https://t.me"
 PING_TEST_URL_DISCORD = "https://discord.com/"
 PING_TEST_URL_INSTAGRAM = "https://www.instagram.com/"
@@ -386,61 +394,110 @@ def parse_paid_servers(text_or_lines=None, start_id: int = 1) -> list[ServerItem
     return servers
 
 
+def _split_host_port(hostport: str) -> tuple[str, int] | None:
+    """Безопасно извлекает (host, port) с поддержкой IPv6 [addr]:port и диапазонов портов."""
+    if not hostport:
+        return None
+    if hostport.startswith("[") and "]" in hostport:
+        host = hostport[1:hostport.index("]")]
+        rest = hostport[hostport.index("]") + 1:]
+        port_str = rest[1:] if rest.startswith(":") else "443"
+    elif ":" in hostport:
+        host, port_str = hostport.rsplit(":", 1)
+    else:
+        host, port_str = hostport, "443"
+
+    host = host.strip()
+    if not host:
+        return None
+    port_first = re.split(r"[-,]", port_str)[0].strip() or "443"
+    try:
+        port = int(port_first)
+    except ValueError:
+        return None
+    if not (1 <= port <= 65535):
+        return None
+    return host, port
+
+
 def convert_item_to_xray_outbound(item: ServerItem, tag: str) -> dict | None:
-    """Конвертирует VLESS / Hysteria2 ServerItem в исходящий узел Xray (outbound)."""
+    """Конвертирует VLESS / Hysteria2 ServerItem в валидный outbound для Xray 26.11+."""
     link = item.raw_url
     p = urllib.parse.urlparse(link)
 
     try:
+        if "@" not in p.netloc:
+            return None
+        userinfo_raw, hostport = p.netloc.rsplit("@", 1)
+        hp = _split_host_port(hostport)
+        if not hp:
+            return None
+        host, port = hp
+
+        q_raw = urllib.parse.parse_qs(p.query)
+        q = {k.lower(): v for k, v in q_raw.items()}
+        getq = lambda k, d="": q.get(k.lower(), [d])[0]
+
+        def build_tls_settings(default_alpn: list[str] | None = None) -> dict:
+            tls_cfg = {
+                "serverName": getq("sni") or host,
+            }
+            fp = getq("fp", "")
+            if fp:
+                tls_cfg["fingerprint"] = fp
+            alpn_raw = getq("alpn", "")
+            if alpn_raw:
+                alpn_list = [a.strip() for a in urllib.parse.unquote(alpn_raw).split(",") if a.strip()]
+                if alpn_list:
+                    tls_cfg["alpn"] = alpn_list
+            elif default_alpn:
+                tls_cfg["alpn"] = default_alpn
+
+            # В Xray 26+ allowInsecure удалён; используем современные pcs / vcn если заданы
+            pcs = getq("pcs") or getq("pinsha256")
+            if pcs:
+                tls_cfg["pinnedPeerCertSha256"] = pcs
+            vcn = getq("vcn")
+            if vcn:
+                tls_cfg["verifyPeerCertByName"] = vcn
+            return tls_cfg
+
         if item.scheme == "hysteria2":
-            auth = urllib.parse.unquote(p.netloc.rsplit("@", 1)[0]) if "@" in p.netloc else ""
-            hostport = p.netloc.rsplit("@", 1)[-1]
-            if hostport.startswith("[") and "]" in hostport:
-                host = hostport[1:hostport.index("]")]
-                rest = hostport[hostport.index("]") + 1:]
-                port_str = rest[1:] if rest.startswith(":") else "443"
-            elif ":" in hostport:
-                host, port_str = hostport.rsplit(":", 1)
-            else:
-                host, port_str = hostport, "443"
-            port_first = re.split(r"[-,]", port_str)[0].strip() or "443"
-
-            q_raw = urllib.parse.parse_qs(p.query)
-            q = {k.lower(): v for k, v in q_raw.items()}
-            getq = lambda k, d="": q.get(k.lower(), [d])[0]
-
-            sni = getq("sni") or host
-            insecure = getq("insecure", getq("allowinsecure", "0")).lower() in ("1", "true", "yes")
-            alpn_raw = getq("alpn", "h3")
-            alpn_list = [a.strip() for a in alpn_raw.split(",") if a.strip()] or ["h3"]
-
+            auth = urllib.parse.unquote(userinfo_raw)
             return {
                 "tag": tag,
                 "protocol": "hysteria",
                 "settings": {
                     "version": 2,
                     "address": host,
-                    "port": int(port_first)
+                    "port": port,
                 },
                 "streamSettings": {
                     "network": "hysteria",
                     "security": "tls",
-                    "tlsSettings": {
-                        "serverName": sni,
-                        "alpn": alpn_list,
-                        "allowInsecure": insecure
-                    },
+                    "tlsSettings": build_tls_settings(default_alpn=["h3"]),
                     "hysteriaSettings": {
                         "version": 2,
-                        "auth": auth
-                    }
-                }
+                        "auth": auth,
+                    },
+                },
             }
 
-        userinfo, hostport = p.netloc.split("@", 1)
-        host, port = (hostport.split(":", 1) if ":" in hostport else (hostport, "443"))
-        q = urllib.parse.parse_qs(p.query)
-        getq = lambda k, d="": q.get(k, [d])[0]
+        # VLESS
+        userinfo = urllib.parse.unquote(userinfo_raw).strip()
+        if not userinfo:
+            return None
+        enc = getq("encryption", "none") or "none"
+        sec = (getq("security", "none") or "none").lower()
+        net = (getq("type", "tcp") or "tcp").lower()
+
+        # Xray 26+ запрещает публичный vless без TLS/REALITY/encryption
+        if sec in ("none", "") and enc == "none":
+            return None
+
+        flow = getq("flow", "")
+        if net not in ("tcp", "raw", "") or sec not in ("reality", "tls"):
+            flow = ""
 
         outbound = {
             "tag": tag,
@@ -448,103 +505,206 @@ def convert_item_to_xray_outbound(item: ServerItem, tag: str) -> dict | None:
             "settings": {
                 "vnext": [{
                     "address": host,
-                    "port": int(port),
+                    "port": port,
                     "users": [{
                         "id": userinfo,
-                        "encryption": getq("encryption", "none"),
-                        "flow": getq("flow", "")
-                    }]
-                }]
+                        "encryption": enc,
+                        "flow": flow,
+                    }],
+                }],
             },
             "streamSettings": {
-                "network": getq("type", "tcp"),
-                "security": getq("security", "none")
-            }
+                "network": net,
+                "security": sec,
+            },
         }
-        sec = getq("security")
         if sec == "reality":
+            pbk = getq("pbk", "").strip()
+            if not pbk:
+                return None
             outbound["streamSettings"]["realitySettings"] = {
-                "serverName": getq("sni"),
-                "fingerprint": getq("fp", "chrome"),
-                "publicKey": getq("pbk"),
-                "shortId": getq("sid"),
-                "spiderX": getq("spx")
+                "serverName": getq("sni") or host,
+                "fingerprint": getq("fp", "chrome") or "chrome",
+                "publicKey": pbk,
+                "shortId": getq("sid", ""),
+                "spiderX": getq("spx", ""),
             }
         elif sec == "tls":
-            outbound["streamSettings"]["tlsSettings"] = {
-                "serverName": getq("sni"),
-                "fingerprint": getq("fp", "chrome")
-            }
+            tls_s = build_tls_settings()
+            if "fingerprint" not in tls_s:
+                tls_s["fingerprint"] = "chrome"
+            outbound["streamSettings"]["tlsSettings"] = tls_s
 
-        net = getq("type", "tcp")
         if net == "ws":
-            outbound["streamSettings"]["wsSettings"] = {
-                "path": getq("path", "/"),
-                "headers": {"Host": getq("host", "")}
-            }
+            ws_cfg = {"path": urllib.parse.unquote(getq("path", "/")) or "/"}
+            ws_host = getq("host", "")
+            if ws_host:
+                ws_cfg["host"] = ws_host
+            outbound["streamSettings"]["wsSettings"] = ws_cfg
         elif net == "grpc":
             outbound["streamSettings"]["grpcSettings"] = {
-                "serviceName": getq("serviceName", ""),
-                "multiMode": getq("mode", "") == "multi"
+                "serviceName": getq("servicename", ""),
+                "multiMode": getq("mode", "") == "multi",
             }
-        elif net in ("xhttp", "http"):
+        elif net in ("xhttp", "splithttp"):
+            xhttp_cfg = {"path": urllib.parse.unquote(getq("path", "/")) or "/"}
+            xh_host = getq("host", "")
+            if xh_host:
+                xhttp_cfg["host"] = xh_host
+            xh_mode = getq("mode", "")
+            if xh_mode:
+                xhttp_cfg["mode"] = xh_mode
+            outbound["streamSettings"]["xhttpSettings"] = xhttp_cfg
+        elif net == "http":
             outbound["streamSettings"]["httpSettings"] = {
-                "path": getq("path", "/"),
-                "host": [getq("host", "")] if getq("host") else []
+                "path": urllib.parse.unquote(getq("path", "/")) or "/",
+                "host": [getq("host", "")] if getq("host") else [],
+            }
+        elif net in ("tcp", "raw") and getq("headertype", "").lower() == "http":
+            req_headers = {}
+            t_host = getq("host", "")
+            if t_host:
+                req_headers["Host"] = [h.strip() for h in t_host.split(",") if h.strip()]
+            outbound["streamSettings"]["tcpSettings"] = {
+                "header": {
+                    "type": "http",
+                    "request": {
+                        "path": [urllib.parse.unquote(getq("path", "/")) or "/"],
+                        "headers": req_headers,
+                    },
+                }
             }
         return outbound
     except Exception:
         return None
 
 
+def _extract_server_host_port(item: ServerItem) -> tuple[str, int] | None:
+    try:
+        p = urllib.parse.urlparse(item.raw_url)
+        if "@" not in p.netloc:
+            return None
+        _, hostport = p.netloc.rsplit("@", 1)
+        return _split_host_port(hostport)
+    except Exception:
+        return None
+
+
+def _tcp_prefilter(
+    servers: list[ServerItem],
+    timeout: float = 1.5,
+    max_workers: int = 150,
+    on_status=None,
+    stop_event: threading.Event = None,
+) -> list[ServerItem]:
+    """
+    Быстрый TCP пре-фильтр перед запуском Xray:
+    Отсеивает мёртвые IP / закрытые порты у TCP-серверов (VLESS) за секунды.
+    Hysteria2 (UDP/QUIC) пропускается напрямую в Xray.
+    """
+    alive = []
+    tcp_items = []
+    for s in servers:
+        if s.scheme == "hysteria2":
+            alive.append(s)
+        else:
+            hp = _extract_server_host_port(s)
+            if not hp:
+                s.ping_ms = None
+                s.ping_status = "Ошибка формата"
+            else:
+                tcp_items.append((s, hp[0], hp[1]))
+
+    if not tcp_items:
+        return alive
+
+    total_tcp = len(tcp_items)
+    checked = 0
+
+    def check_tcp(entry):
+        srv, host, port = entry
+        if stop_event and stop_event.is_set():
+            return srv, False
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return srv, True
+        except Exception:
+            return srv, False
+
+    if on_status:
+        on_status(f"Быстрый TCP пре-фильтр: 0 из {total_tcp}...")
+
+    with ThreadPoolExecutor(max_workers=min(max_workers, total_tcp)) as ex:
+        futures = [ex.submit(check_tcp, entry) for entry in tcp_items]
+        for fut in as_completed(futures):
+            if stop_event and stop_event.is_set():
+                break
+            srv, ok = fut.result()
+            checked += 1
+            if ok:
+                alive.append(srv)
+            else:
+                srv.ping_ms = None
+                srv.ping_status = "Порт закрыт"
+            if on_status and checked % 250 == 0:
+                on_status(f"TCP пре-фильтр: {checked}/{total_tcp} (живых портов: {len(alive)})...")
+
+    return alive
+
+
 def _measure_gstatic_ping(port_num: int, timeout: int) -> tuple[bool, int]:
     """
-    Измеряет задержку как в Happ / v2rayNG (HTTP GET gstatic generate_204 с keep-alive):
-    1) Первый запрос прогревает туннель (с 1 повтором при кратковременном сбое).
-    2) Второй запрос по тому же keep-alive соединению измеряет чистый RTT без лишнего handshake.
+    Измеряет задержку как в Happ / v2rayNG (HTTP GET generate_204 с keep-alive):
+    1) Пробует gstatic.com/generate_204 (с прогревом + тёплым keep-alive замером, 1 повтор).
+    2) При недоступности gstatic пробует cp.cloudflare.com/generate_204.
     """
-    for attempt in range(2):
-        conn = None
-        try:
-            conn = http.client.HTTPConnection("127.0.0.1", port_num, timeout=timeout)
-            req_headers = {
-                "Host": "www.gstatic.com",
-                "User-Agent": "Mozilla/5.0",
-                "Connection": "keep-alive",
-            }
-            # 1. Прогрев / базовый замер
-            t0 = time.perf_counter()
-            conn.request("GET", PING_TEST_URL_GOOGLE, headers=req_headers)
-            resp = conn.getresponse()
-            resp.read()
-            if resp.status not in (200, 204):
-                if attempt == 0:
-                    time.sleep(0.15)
-                continue
-            cold_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
-
-            # 2. Тёплый замер по уже установленному туннелю (ближе всего к пингу в Happ)
+    probe_urls = (
+        (PING_TEST_URL_GOOGLE, "www.gstatic.com"),
+        (PING_TEST_URL_FALLBACK, "cp.cloudflare.com"),
+    )
+    for url, host_hdr in probe_urls:
+        for attempt in range(2):
+            conn = None
             try:
-                t1 = time.perf_counter()
-                conn.request("GET", PING_TEST_URL_GOOGLE, headers=req_headers)
-                resp2 = conn.getresponse()
-                resp2.read()
-                if resp2.status in (200, 204):
-                    warm_ms = max(1, int(round((time.perf_counter() - t1) * 1000)))
-                    return True, min(cold_ms, warm_ms)
-            except Exception:
-                pass
+                conn = http.client.HTTPConnection("127.0.0.1", port_num, timeout=timeout)
+                req_headers = {
+                    "Host": host_hdr,
+                    "User-Agent": "Mozilla/5.0",
+                    "Connection": "keep-alive",
+                }
+                # 1. Прогрев / базовый замер
+                t0 = time.perf_counter()
+                conn.request("GET", url, headers=req_headers)
+                resp = conn.getresponse()
+                resp.read()
+                if resp.status not in (200, 204):
+                    if attempt == 0:
+                        time.sleep(0.15)
+                    continue
+                cold_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
 
-            return True, cold_ms
-        except Exception:
-            if attempt == 0:
-                time.sleep(0.15)
-        finally:
-            if conn:
+                # 2. Тёплый замер по уже установленному туннелю (ближе всего к пингу в Happ)
                 try:
-                    conn.close()
+                    t1 = time.perf_counter()
+                    conn.request("GET", url, headers=req_headers)
+                    resp2 = conn.getresponse()
+                    resp2.read()
+                    if resp2.status in (200, 204):
+                        warm_ms = max(1, int(round((time.perf_counter() - t1) * 1000)))
+                        return True, min(cold_ms, warm_ms)
                 except Exception:
                     pass
+
+                return True, cold_ms
+            except Exception:
+                if attempt == 0:
+                    time.sleep(0.15)
+            finally:
+                if conn:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
     return False, 0
 
 
@@ -616,46 +776,110 @@ def _probe_targets(opener, timeout: int, is_bypass: bool = False) -> tuple[bool,
     return True, g_ms, f"{passed}/4"
 
 
+def _sanitize_xray_batch(
+    xray_path: str,
+    cfg_path: str,
+    cfg_data: dict,
+    tag_to_item: dict[str, ServerItem],
+) -> set[str]:
+    """
+    Проверяет батч через `xray run -test` и автоматически вырезает проблемные outbound'ы,
+    чтобы ни один битый конфиг не обвалил весь батч из 80–100 серверов.
+    Возвращает множество удалённых tag.
+    """
+    removed_tags = set()
+    tag_re = re.compile(r"with tag (proxy_\d+)")
+
+    for _ in range(len(cfg_data["outbounds"]) + 1):
+        if not cfg_data["outbounds"]:
+            break
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump(cfg_data, f)
+        res = subprocess.run([xray_path, "run", "-test", "-c", cfg_path], capture_output=True, text=True)
+        if res.returncode == 0:
+            break
+
+        err_text = (res.stdout or "") + "\n" + (res.stderr or "")
+        m = tag_re.search(err_text)
+        if not m:
+            # Если Xray не назвал конкретный тег, прекращаем, чтобы не зациклиться
+            break
+        bad_tag = m.group(1)
+        removed_tags.add(bad_tag)
+        bad_item = tag_to_item.get(bad_tag)
+        if bad_item:
+            bad_item.ping_ms = None
+            bad_item.ping_status = "Ошибка конфига"
+
+        bad_in = bad_tag.replace("proxy_", "in_")
+        cfg_data["outbounds"] = [o for o in cfg_data["outbounds"] if o.get("tag") != bad_tag]
+        cfg_data["inbounds"] = [i for i in cfg_data["inbounds"] if i.get("tag") != bad_in]
+        cfg_data["routing"]["rules"] = [r for r in cfg_data["routing"]["rules"] if r.get("outboundTag") != bad_tag]
+
+    return removed_tags
+
+
 def test_servers_ping_xray(
     servers: list[ServerItem],
     on_progress=None,
     on_status=None,
     timeout: int = 5,
-    batch_size: int = 80,
+    batch_size: int = 100,
     stop_event: threading.Event = None
 ):
     """
-    Улучшенная проверка через Xray (ближе к Happ по пингу и без ложных отсевов):
+    Точная и быстрая проверка для баз 10–15к серверов:
+    - Этап 0: Быстрый TCP пре-фильтр (отсеивает закрытые порты у VLESS за секунды; Hysteria2 идёт сразу в Xray).
+    - Авто-валидация батча (`xray run -test`): вырезает любой битый конфиг без падения всего батча.
     - Раунд 1:
-      1) Пинг измеряется по gstatic generate_204 с keep-alive (прогрев + тёплый замер, 1 повтор).
+      1) Пинг как в Happ (keep-alive gstatic generate_204 + Cloudflare fallback, прогрев + тёплый замер).
       2) Для обходов (is_bypass=True) этого достаточно.
-      3) Для остальных проверяется доступность TG, YouTube, Discord, Instagram (лёгкий HEAD,
-         достаточно >= 2 из 4 ответов — разовый 429/Cloudflare на одном сайте не убивает рабочий сервер).
-    - Короткая пауза 3 сек (для стабильности) и Раунд 2 (повторный тёплый замер generate_204 с 1 повтором).
+      3) Для остальных проверяется доступность TG, YouTube, Discord, Instagram (>= 2 из 4).
+    - Пауза 3 сек и Раунд 2 (повторный тёплый замер generate_204). Итог: min(ping1, ping2).
     """
     xray_path = ensure_xray_binary()
     core_dir = get_core_dir()
-    
+
     total = len(servers)
-    completed = 0
+    if total == 0:
+        return
+
+    # Этап 0: TCP пре-фильтр
+    candidates = _tcp_prefilter(
+        servers,
+        timeout=1.5,
+        max_workers=150,
+        on_status=on_status,
+        stop_event=stop_event,
+    )
+    if stop_event and stop_event.is_set():
+        return
+
+    completed = total - len(candidates)
+    if on_progress:
+        on_progress(completed, total)
+    if on_status:
+        on_status(f"TCP пре-фильтр завершён: {len(candidates)} из {total} кандидатов идут в Xray...")
+
     base_port = 25000
 
-    for start_idx in range(0, total, batch_size):
+    for start_idx in range(0, len(candidates), batch_size):
         if stop_event and stop_event.is_set():
             break
 
-        chunk = servers[start_idx:start_idx + batch_size]
+        chunk = candidates[start_idx:start_idx + batch_size]
         inbounds = []
         outbounds = []
         routing_rules = []
         port_map = {}
+        tag_to_item = {}
 
         for i, item in enumerate(chunk):
             p = base_port + (start_idx + i) % 15000
             tag = f"proxy_{p}"
             out = convert_item_to_xray_outbound(item, tag)
             if not out:
-                item.ping_status = "Ошибка формата"
+                item.ping_status = "Невалидный конфиг"
                 item.ping_ms = None
                 continue
 
@@ -672,8 +896,12 @@ def test_servers_ping_xray(
                 "outboundTag": tag
             })
             port_map[item] = p
+            tag_to_item[tag] = item
 
         if not inbounds:
+            completed += len(chunk)
+            if on_progress:
+                on_progress(completed, total)
             continue
 
         cfg_name = f"test_cfg_{start_idx}.json"
@@ -684,8 +912,21 @@ def test_servers_ping_xray(
             "outbounds": outbounds,
             "routing": {"rules": routing_rules}
         }
-        with open(cfg_path, "w", encoding="utf-8") as f:
-            json.dump(cfg_data, f)
+        removed_tags = _sanitize_xray_batch(xray_path, cfg_path, cfg_data, tag_to_item)
+        for bad_tag in removed_tags:
+            bad_item = tag_to_item.get(bad_tag)
+            if bad_item and bad_item in port_map:
+                del port_map[bad_item]
+
+        if not port_map:
+            completed += len(chunk)
+            if on_progress:
+                on_progress(completed, total)
+            try:
+                os.remove(cfg_path)
+            except Exception:
+                pass
+            continue
 
         proc = subprocess.Popen(
             [xray_path, "run", "-c", cfg_path],
@@ -702,7 +943,7 @@ def test_servers_ping_xray(
             ok_g, ping1 = _measure_gstatic_ping(port_num, timeout)
             if not ok_g:
                 srv.ping_ms = None
-                srv.ping_status = "Таймаут (Google)"
+                srv.ping_status = "Таймаут (204)"
                 return
 
             if srv.is_bypass:
@@ -729,13 +970,13 @@ def test_servers_ping_xray(
                 srv.ping_ms = None
                 srv.ping_status = f"Блок ({passed}/4)"
 
-        with ThreadPoolExecutor(max_workers=min(60, len(port_map))) as executor:
+        with ThreadPoolExecutor(max_workers=min(75, len(port_map))) as executor:
             futures = [executor.submit(run_round1, srv, port_map[srv]) for srv in port_map]
             for fut in as_completed(futures):
                 if stop_event and stop_event.is_set():
                     break
 
-        # Короткая пауза 3 сек перед повторным замером стабильности (быстрее на 5к серверах)
+        # Короткая пауза 3 сек перед повторным замером стабильности
         if round1_results and not (stop_event and stop_event.is_set()):
             for step in range(6):
                 if stop_event and stop_event.is_set():
@@ -759,12 +1000,12 @@ def test_servers_ping_xray(
                 srv.ping_status = f"Нестабильный ({passed}/4)"
 
         if round1_results and not (stop_event and stop_event.is_set()):
-            with ThreadPoolExecutor(max_workers=min(40, len(round1_results))) as executor2:
+            with ThreadPoolExecutor(max_workers=min(50, len(round1_results))) as executor2:
                 futures2 = [executor2.submit(run_round2, srv) for srv in round1_results]
                 for fut in as_completed(futures2):
                     pass
 
-        completed += len(port_map)
+        completed += len(chunk)
         if on_progress:
             on_progress(completed, total)
 
