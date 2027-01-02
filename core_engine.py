@@ -28,17 +28,20 @@ import ssl
 import json
 import base64
 import time
+import http.client
 import zipfile
 import io
 import subprocess
 import threading
 import urllib.request
 import urllib.parse
+import urllib.error
 from datetime import datetime, timezone, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-# Список источников VLESS конфигов
+# Список источников конфигов (VLESS + Hysteria2 / hy2; фокус на РФ, обходах и проверенных базах)
 SOURCE_URLS = [
+    # Базовые источники
     "https://raw.githubusercontent.com/bobrinaw/vlessforu/refs/heads/main/working_configs.txt",
     "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS.txt",
     "https://raw.githubusercontent.com/Hidashimora/free-vpn-anti-rkn/refs/heads/main/configs/1.1.txt",
@@ -48,7 +51,19 @@ SOURCE_URLS = [
     "https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/refs/heads/main/verified_configs.txt",
     "https://raw.githubusercontent.com/histeenn/VLESS-PO-GRIBI/refs/heads/main/deploy/subscriptions/1.txt",
     "https://raw.githubusercontent.com/histeenn/VLESS-PO-GRIBI/refs/heads/main/deploy/subscriptions/17.txt",
-    "https://raw.githubusercontent.com/histeenn/VLESS-PO-GRIBI/refs/heads/main/deploy/subscriptions/24.txt"
+    "https://raw.githubusercontent.com/histeenn/VLESS-PO-GRIBI/refs/heads/main/deploy/subscriptions/24.txt",
+    # Расширенные базы (РФ, белые списки, обходы CIDR/SNI, анти-РКН, Hysteria2)
+    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
+    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-all.txt",
+    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_SS+All_RUS.txt",
+    "https://raw.githubusercontent.com/Hidashimora/free-vpn-anti-rkn/main/configs/vpn.txt",
+    "https://raw.githubusercontent.com/whoahaow/rjsxrd/refs/heads/main/githubmirror/bypass/bypass-all.txt",
+    "https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/ru_configs.txt",
+    "https://raw.githubusercontent.com/svinakraft-maker/FlareFeed/main/public/ru.txt",
+    "https://raw.githubusercontent.com/pie-with-jam/PulseProxy/refs/heads/main/githubmirror/30.txt",
+    "https://raw.githubusercontent.com/ShatakVPN/ConfigForge-V2Ray/main/configs/ru/vless.txt",
+    "https://raw.githubusercontent.com/ShatakVPN/ConfigForge-V2Ray/main/configs/ru/hysteria2.txt",
+    "https://raw.githubusercontent.com/svinakraft-maker/FlareFeed/main/public/hysteria2.txt",
 ]
 
 # Адреса для комплексной проверки доступности (Google, Telegram, Discord, Instagram, YouTube)
@@ -137,9 +152,9 @@ def ensure_xray_binary(on_status=None) -> str:
     return xray_path
 
 
-def fetch_source_configs(urls: list[str] = None, timeout: int = 30) -> list[str]:
+def fetch_source_configs(urls: list[str] = None, timeout: int = 20) -> list[str]:
     """
-    Скачивает VLESS конфиги из всех источников в списке,
+    Параллельно скачивает VLESS и Hysteria2 конфиги из всех источников в списке,
     дедуплицирует по содержимому ссылки (без учета хеша).
     """
     if urls is None:
@@ -150,37 +165,44 @@ def fetch_source_configs(urls: list[str] = None, timeout: int = 30) -> list[str]
         "Accept": "*/*"
     }
 
-    all_lines = []
-    seen_bases = set()
-
-    for url in urls:
+    def fetch_one(url: str) -> list[str]:
         clean_url = url
-        # Автоматическая конвертация github.com/.../blob/... в raw.githubusercontent.com/...
         if "github.com/" in clean_url and "/blob/" in clean_url:
             clean_url = clean_url.replace("github.com/", "raw.githubusercontent.com/").replace("/blob/", "/")
         if "refs/BLACK_VLESS_RUS.txt" in clean_url:
             clean_url = clean_url.replace("refs/BLACK_VLESS_RUS.txt", "main/BLACK_VLESS_RUS.txt")
 
-        for attempt in range(1, 4):
+        for attempt in range(1, 3):
             try:
                 req = urllib.request.Request(clean_url, headers=headers)
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     content = resp.read().decode("utf-8", errors="ignore")
-                    lines = [line.strip() for line in content.splitlines() if line.strip()]
-                    
-                    for line in lines:
-                        if line.lower().startswith(VPN_SCHEMES):
-                            base = line.split("#", 1)[0].strip()
-                            if base not in seen_bases:
-                                seen_bases.add(base)
-                                all_lines.append(line)
-                        elif line.startswith("#"):
-                            all_lines.append(line)
-                    break
+                    out = []
+                    for line in content.splitlines():
+                        s = line.strip()
+                        if s and (s.lower().startswith(VPN_SCHEMES) or s.startswith("#")):
+                            out.append(s)
+                    return out
             except Exception:
-                if attempt == 3:
-                    pass
-                time.sleep(1)
+                if attempt < 2:
+                    time.sleep(0.6)
+        return []
+
+    all_lines = []
+    seen_bases = set()
+
+    with ThreadPoolExecutor(max_workers=min(10, max(1, len(urls)))) as executor:
+        results = list(executor.map(fetch_one, urls))
+
+    for lines in results:
+        for line in lines:
+            if line.lower().startswith(VPN_SCHEMES):
+                base = line.split("#", 1)[0].strip()
+                if base not in seen_bases:
+                    seen_bases.add(base)
+                    all_lines.append(line)
+            elif line.startswith("#"):
+                all_lines.append(line)
 
     return all_lines
 
@@ -475,93 +497,141 @@ def convert_item_to_xray_outbound(item: ServerItem, tag: str) -> dict | None:
         return None
 
 
+def _measure_gstatic_ping(port_num: int, timeout: int) -> tuple[bool, int]:
+    """
+    Измеряет задержку как в Happ / v2rayNG (HTTP GET gstatic generate_204 с keep-alive):
+    1) Первый запрос прогревает туннель (с 1 повтором при кратковременном сбое).
+    2) Второй запрос по тому же keep-alive соединению измеряет чистый RTT без лишнего handshake.
+    """
+    for attempt in range(2):
+        conn = None
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port_num, timeout=timeout)
+            req_headers = {
+                "Host": "www.gstatic.com",
+                "User-Agent": "Mozilla/5.0",
+                "Connection": "keep-alive",
+            }
+            # 1. Прогрев / базовый замер
+            t0 = time.perf_counter()
+            conn.request("GET", PING_TEST_URL_GOOGLE, headers=req_headers)
+            resp = conn.getresponse()
+            resp.read()
+            if resp.status not in (200, 204):
+                if attempt == 0:
+                    time.sleep(0.15)
+                continue
+            cold_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
+
+            # 2. Тёплый замер по уже установленному туннелю (ближе всего к пингу в Happ)
+            try:
+                t1 = time.perf_counter()
+                conn.request("GET", PING_TEST_URL_GOOGLE, headers=req_headers)
+                resp2 = conn.getresponse()
+                resp2.read()
+                if resp2.status in (200, 204):
+                    warm_ms = max(1, int(round((time.perf_counter() - t1) * 1000)))
+                    return True, min(cold_ms, warm_ms)
+            except Exception:
+                pass
+
+            return True, cold_ms
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.15)
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return False, 0
+
+
+def _check_single_service(opener, url: str, timeout: int) -> bool:
+    """Лёгкая проверка доступности сервиса (HEAD с фолбэком на GET и 1 повтором)."""
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/125.0.0.0"}
+    for attempt in range(2):
+        for method in ("HEAD", "GET"):
+            try:
+                req = urllib.request.Request(url, headers=headers, method=method)
+                with opener.open(req, timeout=timeout) as resp:
+                    status = resp.status
+                    if method == "HEAD" and status == 405:
+                        continue
+                    # Любой прямой HTTP-ответ (кроме proxy auth 407) означает, что сайт ответил через туннель
+                    return 200 <= status < 500 and status != 407
+            except urllib.error.HTTPError as he:
+                if method == "HEAD" and he.code == 405:
+                    continue
+                if 200 <= he.code < 500 and he.code != 407:
+                    return True
+                break
+            except Exception:
+                break
+        if attempt == 0:
+            time.sleep(0.15)
+    return False
+
+
+def _check_reachability(opener, timeout: int) -> tuple[bool, int]:
+    """
+    Проверяет реальный доступ в интернет через 4 сервиса:
+    Telegram, YouTube, Discord, Instagram.
+    Чтобы рабочие серверы не отсеивались из-за разового 429/Cloudflare на одном сайте,
+    сервер считается рабочим при ответе минимум 2 из 4 сервисов.
+    """
+    targets = (
+        PING_TEST_URL_TELEGRAM,
+        PING_TEST_URL_YOUTUBE,
+        PING_TEST_URL_DISCORD,
+        PING_TEST_URL_INSTAGRAM,
+    )
+    svc_timeout = max(3, min(timeout, 5))
+    passed = 0
+    for url in targets:
+        if _check_single_service(opener, url, svc_timeout):
+            passed += 1
+    return (passed >= 2), passed
+
+
 def _probe_targets(opener, timeout: int, is_bypass: bool = False) -> tuple[bool, int, str]:
-    """
-    Проверяет доступность:
-    - Для серверов обхода (is_bypass=True): ТОЛЬКО Google (http://www.gstatic.com/generate_204).
-    - Для обычных серверов: 5 ключевых сервисов: Google, Telegram, Discord, Instagram, YouTube.
-    Возвращает (успех, средний_пинг, статус/ошибка).
-    """
-    # 1. Google
-    t0 = time.time()
+    """Совместимая обёртка для проверки доступности (Google + 4 сервиса)."""
+    t0 = time.perf_counter()
     try:
         req = urllib.request.Request(PING_TEST_URL_GOOGLE, headers={"User-Agent": "Mozilla/5.0"})
         with opener.open(req, timeout=timeout) as resp:
             if resp.status not in (200, 204):
                 return False, 0, "Таймаут (Google)"
-            g_ms = int(round((time.time() - t0) * 1000))
+            g_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
     except Exception:
         return False, 0, "Таймаут (Google)"
 
-    # Для серверов обхода достаточно одной проверки gstatic
     if is_bypass:
         return True, g_ms, "OK"
 
-    # 2. Telegram
-    t1 = time.time()
-    try:
-        req = urllib.request.Request(PING_TEST_URL_TELEGRAM, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
-        with opener.open(req, timeout=timeout) as resp:
-            if resp.status not in (200, 204, 301, 302, 307, 308):
-                return False, 0, "TG недоступен"
-            tg_ms = int(round((time.time() - t1) * 1000))
-    except Exception:
-        return False, 0, "TG недоступен"
-
-    # 3. Discord
-    t2 = time.time()
-    try:
-        req = urllib.request.Request(PING_TEST_URL_DISCORD, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/125.0.0.0"})
-        with opener.open(req, timeout=timeout) as resp:
-            if resp.status not in (200, 204, 301, 302, 307, 308):
-                return False, 0, "Discord недоступен"
-            dc_ms = int(round((time.time() - t2) * 1000))
-    except Exception:
-        return False, 0, "Discord недоступен"
-
-    # 4. Instagram
-    t3 = time.time()
-    try:
-        req = urllib.request.Request(PING_TEST_URL_INSTAGRAM, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/125.0.0.0"})
-        with opener.open(req, timeout=timeout) as resp:
-            if resp.status not in (200, 204, 301, 302, 307, 308):
-                return False, 0, "Instagram недоступен"
-            ig_ms = int(round((time.time() - t3) * 1000))
-    except Exception:
-        return False, 0, "Instagram недоступен"
-
-    # 5. YouTube
-    t4 = time.time()
-    try:
-        req = urllib.request.Request(PING_TEST_URL_YOUTUBE, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
-        with opener.open(req, timeout=timeout) as resp:
-            if resp.status not in (200, 204, 301, 302, 307, 308):
-                return False, 0, "YouTube недоступен"
-            yt_ms = int(round((time.time() - t4) * 1000))
-    except Exception:
-        return False, 0, "YouTube недоступен"
-
-    avg_round = int(round((g_ms + tg_ms + dc_ms + ig_ms + yt_ms) / 5.0))
-    return True, avg_round, "OK"
+    ok, passed = _check_reachability(opener, timeout)
+    if not ok:
+        return False, 0, f"Блок ({passed}/4)"
+    return True, g_ms, f"{passed}/4"
 
 
 def test_servers_ping_xray(
     servers: list[ServerItem],
     on_progress=None,
     on_status=None,
-    timeout: int = 8,
-    batch_size: int = 35,
+    timeout: int = 5,
+    batch_size: int = 80,
     stop_event: threading.Event = None
 ):
     """
-    Комплексная двойная проверка доступности через Xray (2 раунда с интервалом 15 секунд):
-    В каждом раунде проверяются 5 сервисов:
-    1) HTTP GET на Google (gstatic generate_204)
-    2) HTTPS GET на Telegram (https://t.me)
-    3) HTTPS GET на Discord (https://discord.com/)
-    4) HTTPS GET на Instagram (https://www.instagram.com/)
-    5) HTTPS GET на YouTube (https://www.youtube.com/generate_204)
-    В поле ping выводится средний пинг из двух средних пингов проверок!
+    Улучшенная проверка через Xray (ближе к Happ по пингу и без ложных отсевов):
+    - Раунд 1:
+      1) Пинг измеряется по gstatic generate_204 с keep-alive (прогрев + тёплый замер, 1 повтор).
+      2) Для обходов (is_bypass=True) этого достаточно.
+      3) Для остальных проверяется доступность TG, YouTube, Discord, Instagram (лёгкий HEAD,
+         достаточно >= 2 из 4 ответов — разовый 429/Cloudflare на одном сайте не убивает рабочий сервер).
+    - Короткая пауза 3 сек (для стабильности) и Раунд 2 (повторный тёплый замер generate_204 с 1 повтором).
     """
     xray_path = ensure_xray_binary()
     core_dir = get_core_dir()
@@ -622,13 +692,24 @@ def test_servers_ping_xray(
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL
         )
-        time.sleep(0.8)
+        time.sleep(0.9)
 
         round1_results = {}
 
         def run_round1(srv: ServerItem, port_num: int):
             if stop_event and stop_event.is_set():
                 return
+            ok_g, ping1 = _measure_gstatic_ping(port_num, timeout)
+            if not ok_g:
+                srv.ping_ms = None
+                srv.ping_status = "Таймаут (Google)"
+                return
+
+            if srv.is_bypass:
+                srv.ping_ms = ping1
+                srv.ping_status = f"{ping1} ms (обход)"
+                return
+
             proxy_handler = urllib.request.ProxyHandler({
                 "http": f"http://127.0.0.1:{port_num}",
                 "https": f"http://127.0.0.1:{port_num}"
@@ -640,50 +721,45 @@ def test_servers_ping_xray(
                 proxy_handler,
                 urllib.request.HTTPSHandler(context=ssl_ctx)
             )
-            ok, avg1, err = _probe_targets(opener, timeout, is_bypass=srv.is_bypass)
-            if ok:
-                if srv.is_bypass:
-                    # Для серверов обхода достаточно одной проверки gstatic (без раунда 2)
-                    srv.ping_ms = avg1
-                    srv.ping_status = f"{avg1} ms"
-                else:
-                    round1_results[srv] = (avg1, opener)
-                    srv.ping_status = f"Раунд 1: {avg1} ms"
+            ok_reach, passed = _check_reachability(opener, timeout)
+            if ok_reach:
+                round1_results[srv] = (ping1, port_num, passed)
+                srv.ping_status = f"Р1: {ping1} ms ({passed}/4)"
             else:
                 srv.ping_ms = None
-                srv.ping_status = err
+                srv.ping_status = f"Блок ({passed}/4)"
 
-        with ThreadPoolExecutor(max_workers=min(30, len(port_map))) as executor:
+        with ThreadPoolExecutor(max_workers=min(60, len(port_map))) as executor:
             futures = [executor.submit(run_round1, srv, port_map[srv]) for srv in port_map]
             for fut in as_completed(futures):
                 if stop_event and stop_event.is_set():
                     break
 
-        # Пауза 15 секунд перед вторым раундом для проверки стабильности соединения
+        # Короткая пауза 3 сек перед повторным замером стабильности (быстрее на 5к серверах)
         if round1_results and not (stop_event and stop_event.is_set()):
-            for sec in range(15, 0, -1):
+            for step in range(6):
                 if stop_event and stop_event.is_set():
                     break
-                if on_status:
-                    on_status(f"Интервал 15 сек перед Раундом 2 (осталось {sec} сек)...")
-                time.sleep(1)
+                if on_status and step % 2 == 0:
+                    on_status(f"Стабилизация 3 сек перед замером 2 (осталось {3 - step // 2} сек)...")
+                time.sleep(0.5)
 
-        # Раунд 2
         def run_round2(srv: ServerItem):
             if stop_event and stop_event.is_set():
                 return
-            avg1, opener = round1_results[srv]
-            ok2, avg2, err2 = _probe_targets(opener, timeout, is_bypass=srv.is_bypass)
+            ping1, port_num, passed = round1_results[srv]
+            ok2, ping2 = _measure_gstatic_ping(port_num, timeout)
             if ok2:
-                final_avg = int(round((avg1 + avg2) / 2.0))
-                srv.ping_ms = final_avg
-                srv.ping_status = f"{final_avg} ms"
+                # Берём минимум из двух тёплых замеров (убирает скачки холодного DNS/handshake, ближе к пингу в Happ)
+                final_ms = min(ping1, ping2)
+                srv.ping_ms = final_ms
+                srv.ping_status = f"{final_ms} ms ({passed}/4)"
             else:
                 srv.ping_ms = None
-                srv.ping_status = f"Сбой раунда 2 ({err2})"
+                srv.ping_status = f"Нестабильный ({passed}/4)"
 
         if round1_results and not (stop_event and stop_event.is_set()):
-            with ThreadPoolExecutor(max_workers=min(25, len(round1_results))) as executor2:
+            with ThreadPoolExecutor(max_workers=min(40, len(round1_results))) as executor2:
                 futures2 = [executor2.submit(run_round2, srv) for srv in round1_results]
                 for fut in as_completed(futures2):
                     pass

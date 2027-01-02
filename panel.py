@@ -212,7 +212,7 @@ class OUVPNPanelApp:
         stats_box = tk.Frame(top_frame, bg=self.c_bg)
         stats_box.pack(side="right")
 
-        self.card_total = self._create_stat_card(stats_box, "VLESS в источнике", "0")
+        self.card_total = self._create_stat_card(stats_box, "Серверов в источнике", "0")
         self.card_updated = self._create_stat_card(stats_box, "Обновление источника", "--")
         self.card_selected = self._create_stat_card(stats_box, "Выбрано для Push", "0", highlight=True)
 
@@ -258,7 +258,7 @@ class OUVPNPanelApp:
         # Кнопка: Проверить пинг
         self.btn_ping = tk.Button(
             action_bar,
-            text="⚡ Проверить пинг (5 сайтов x2)",
+            text="⚡ Проверить пинг (Happ + доступ)",
             font=("Segoe UI", 10, "bold"),
             bg="#3b2b5e",
             fg="#e9d5ff",
@@ -469,7 +469,7 @@ class OUVPNPanelApp:
         self.tree.heading("sel", text="Статус выбора", anchor="center")
         self.tree.heading("name", text="Название сервера для ouvpn.txt", anchor="w")
         self.tree.heading("country", text="Страна", anchor="center")
-        self.tree.heading("ping", text="Ср. пинг (5 сайтов x2)", anchor="center")
+        self.tree.heading("ping", text="Пинг Happ / доступ", anchor="center")
         self.tree.heading("fast", text="Скоростной", anchor="center")
 
         self.tree.column("drag", width=35, anchor="center")
@@ -749,7 +749,7 @@ class OUVPNPanelApp:
         
         ping_disp = srv.ping_status
         if srv.ping_ms is not None:
-            ping_disp = f"⚡ {srv.ping_ms} ms"
+            ping_disp = f"⚡ {srv.ping_status}" if "ms" in srv.ping_status else f"⚡ {srv.ping_ms} ms"
 
         self.tree.item(
             item_id,
@@ -814,7 +814,7 @@ class OUVPNPanelApp:
             
             ping_disp = srv.ping_status
             if srv.ping_ms is not None:
-                ping_disp = f"⚡ {srv.ping_ms} ms"
+                ping_disp = f"⚡ {srv.ping_status}" if "ms" in srv.ping_status else f"⚡ {srv.ping_ms} ms"
 
             if srv.is_fast:
                 tag = "gold"
@@ -1352,7 +1352,7 @@ class OUVPNPanelApp:
         def on_prog(completed, total):
             def ui_update():
                 self.prog_bar["value"] = completed
-                self.set_status(f"Проверка пинга (5 сервисов x2): {completed} из {total}...")
+                self.set_status(f"Проверка пинга (Happ + доступ): {completed} из {total}...")
                 for srv in self.servers:
                     iid = str(srv.source_id)
                     if self.tree.exists(iid):
@@ -1366,8 +1366,8 @@ class OUVPNPanelApp:
                     self.servers,
                     on_progress=on_prog,
                     on_status=self.set_status,
-                    timeout=8,
-                    batch_size=35,
+                    timeout=5,
+                    batch_size=80,
                     stop_event=self.stop_ping_event
                 )
 
